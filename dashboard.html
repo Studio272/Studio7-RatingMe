@@ -1837,6 +1837,8 @@
               <option value="topicResp_asc">ตอบกลับ Demo Topic ต่ำ→สูง</option>
               <option value="topicFail_desc">%ไม่สำเร็จ Demo Topic สูง→ต่ำ</option>
               <option value="topicFail_asc">%ไม่สำเร็จ Demo Topic ต่ำ→สูง</option>
+              <option value="achieve_desc">Achieve สูง→ต่ำ</option>
+              <option value="achieve_asc">Achieve ต่ำ→สูง</option>
               <option value="rating_desc">ความพึงพอใจ สูง→ต่ำ</option>
               <option value="rating_asc">ความพึงพอใจ ต่ำ→สูง</option>
               <option value="name">ชื่อ A→Z</option>
@@ -2059,6 +2061,94 @@
       const dObj = new Date(str.split(' ')[0]);
       if (!isNaN(dObj.getTime())) return dObj;
       return null;
+    }
+
+    function parseTimeParts(str) {
+      if (!str) return null;
+      const m = String(str).match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?/i);
+      if (!m) return null;
+      let hh = parseInt(m[1], 10);
+      const mm = parseInt(m[2], 10);
+      const ss = m[3] ? parseInt(m[3], 10) : 0;
+      const ap = m[4] ? m[4].toUpperCase() : '';
+      if (ap === 'PM' && hh < 12) hh += 12;
+      if (ap === 'AM' && hh === 12) hh = 0;
+      if (hh < 0 || hh >= 24 || mm < 0 || mm >= 60 || ss < 0 || ss >= 60) return null;
+      return { hh, mm, ss };
+    }
+
+    function extractTimeMs(dateVal, timeVal, year, month, day) {
+      if (!year || !month || !day) return { timestampMs: null, hasTime: false };
+      if (typeof dateVal === 'number' && !isNaN(dateVal)) {
+        const frac = dateVal - Math.floor(dateVal);
+        if (Math.abs(frac) > 1e-7) {
+          const dUtc = new Date(Math.round((dateVal - 25569) * 86400 * 1000));
+          return {
+            timestampMs: Date.UTC(year, month - 1, day, dUtc.getUTCHours(), dUtc.getUTCMinutes(), dUtc.getUTCSeconds()),
+            hasTime: true
+          };
+        }
+      } else if (dateVal) {
+        const t = parseTimeParts(dateVal);
+        if (t) return { timestampMs: Date.UTC(year, month - 1, day, t.hh, t.mm, t.ss), hasTime: true };
+      }
+      if (typeof timeVal === 'number' && !isNaN(timeVal)) {
+        const frac = timeVal >= 1 ? (timeVal - Math.floor(timeVal)) : timeVal;
+        const totalSec = Math.round(frac * 86400);
+        const hh = Math.floor(totalSec / 3600) % 24;
+        const mm = Math.floor((totalSec % 3600) / 60);
+        const ss = totalSec % 60;
+        return { timestampMs: Date.UTC(year, month - 1, day, hh, mm, ss), hasTime: true };
+      } else if (timeVal !== null && timeVal !== undefined && String(timeVal).trim() !== '') {
+        const t = parseTimeParts(timeVal);
+        if (t) return { timestampMs: Date.UTC(year, month - 1, day, t.hh, t.mm, t.ss), hasTime: true };
+      }
+      return { timestampMs: Date.UTC(year, month - 1, day, 0, 0, 0), hasTime: false };
+    }
+
+    function isTopicSuccessRow(r) {
+      const fb2 = String(r.feedback2 || '').trim();
+      return Boolean(fb2 && fb2 !== '-' && fb2 !== 'N/A');
+    }
+
+    function getTopicDupCutSet(records) {
+      const cutSet = new Set();
+      const groups = {};
+      records.forEach(r => {
+        if (!isTopicSuccessRow(r)) return;
+        const staffKey = (r.staffId && r.staffId !== '-') ? r.staffId : r.staffName;
+        if (!staffKey || staffKey === 'ไม่ระบุ' || !r.date || !r.hasTime || r.timestampMs == null) return;
+        const gKey = `${staffKey}__${r.date}`;
+        if (!groups[gKey]) groups[gKey] = [];
+        groups[gKey].push(r);
+      });
+      const THIRTY_MIN_MS = 30 * 60 * 1000;
+      Object.values(groups).forEach(list => {
+        if (list.length <= 1) return;
+        list.sort((a, b) => a.timestampMs - b.timestampMs);
+        let lastAcceptedTs = list[0].timestampMs;
+        for (let i = 1; i < list.length; i++) {
+          if (list[i].timestampMs - lastAcceptedTs < THIRTY_MIN_MS) {
+            cutSet.add(list[i]);
+          } else {
+            lastAcceptedTs = list[i].timestampMs;
+          }
+        }
+      });
+      return cutSet;
+    }
+
+    function calcRatingTargetDays(ratingRecords) {
+      const maxDayByMonth = {};
+      ratingRecords.forEach(r => {
+        if (r.year && r.month && r.day) {
+          const ym = `${r.year}-${String(r.month).padStart(2, '0')}`;
+          if (!maxDayByMonth[ym] || r.day > maxDayByMonth[ym]) {
+            maxDayByMonth[ym] = r.day;
+          }
+        }
+      });
+      return Object.values(maxDayByMonth).reduce((sum, d) => sum + d, 0);
     }
 
     const colorPalette = ['#1d4ed8', '#7c3aed', '#059669', '#d97706', '#e11d48', '#0891b2', '#6366f1', '#84cc16', '#f59e0b', '#10b981'];
@@ -2524,6 +2614,8 @@
       const getCol = (kws) => { let c = headers.find(h => kws.some(k => h.toLowerCase() === k.toLowerCase())); if (c) return c; return headers.find(h => kws.some(k => h.toLowerCase().includes(k.toLowerCase()))); };
 
       const dateKey = getCol(['doc date', 'completed date (day)', 'date', 'วันที่']);
+      const timeKey = getCol(['completed date (time)', 'completed time', 'created time', 'เวลา', 'timestamp', 'time'])
+        || headers.find(h => /completed\s*date(?!\s*\(day\))/i.test(h));
       const staffNameKey = getCol(['officer (name)', 'staff name', 'พนักงาน']);
       const staffIdKey = getCol(['officer (id)', 'staff id', 'รหัส']);
       const branchKey = getCol(['branch (name)', 'store name', 'สาขา']);
@@ -2566,20 +2658,29 @@
       let diagSavedCount = 0;
 
       data.forEach(row => {
-        const dObj = normalizeDate(row[dateKey]);
+        const rawDateVal = row[dateKey];
+        const dObj = normalizeDate(rawDateVal);
         let dateStr = null;
         let year = null;
         let month = null;
         let day = null;
 
         if (dObj) {
-          year = dObj.getFullYear();
-          month = dObj.getMonth() + 1; // 1-12
-          day = dObj.getDate();
+          if (typeof rawDateVal === 'number') {
+            year = dObj.getUTCFullYear();
+            month = dObj.getUTCMonth() + 1; // 1-12
+            day = dObj.getUTCDate();
+          } else {
+            year = dObj.getFullYear();
+            month = dObj.getMonth() + 1; // 1-12
+            day = dObj.getDate();
+          }
           dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
           state.availableYears.add(year);
           state.availableMonths.add(month);
         }
+
+        const timeInfo = extractTimeMs(rawDateVal, timeKey ? row[timeKey] : null, year, month, day);
 
         let branch = String(row[branchKey] || '').trim();
         if (branch && branch !== '-') { branch = branch.replace(/^ID\d+\s*:\s*/, ''); state.availableBranches.add(branch); }
@@ -2644,6 +2745,7 @@
 
         const obj = {
           date: dateStr, year, month, day,
+          timestampMs: timeInfo.timestampMs, hasTime: timeInfo.hasTime,
           staffName: cleanName, staffId: String(row[staffIdKey] || '-').trim(),
           branch,
           price: getVal(row[priceKey]), qty: getVal(row[qtyKey]), docNo: String(row[docNoKey] || '').trim().toUpperCase(),
@@ -3754,17 +3856,21 @@
       let discPctSubEl = document.getElementById('kpi-disc-pct-sub');
       if (discPctSubEl) discPctSubEl.textContent = `จาก ${tDemos.toLocaleString()} Demo`;
 
-      // Demo Topic (feedback2) success/failure KPI
-      let topicRespOk = 0, topicRespFail = 0;
+      // Demo Topic (feedback2) success/failure KPI (dedupe < 30 min same staff same day)
+      const curTopicCutSet = getTopicDupCutSet(curRating);
+      let topicRespOk = 0, topicRespFail = 0, topicDupCut = curTopicCutSet.size;
       curRating.forEach(r => {
-        let fb2 = String(r.feedback2 || '').trim();
-        if (fb2 && fb2 !== '-' && fb2 !== 'N/A') topicRespOk++; else topicRespFail++;
+        if (isTopicSuccessRow(r)) {
+          if (!curTopicCutSet.has(r)) topicRespOk++;
+        } else {
+          topicRespFail++;
+        }
       });
       let topicRespFailPct = tDemos > 0 ? ((topicRespFail / tDemos) * 100).toFixed(1) : '0.0';
       let topicRespEl = document.getElementById('kpi-demotopic-success');
       if (topicRespEl) topicRespEl.textContent = topicRespOk.toLocaleString();
       let topicRespSubEl = document.getElementById('kpi-demotopic-sub');
-      if (topicRespSubEl) topicRespSubEl.innerHTML = `สำเร็จ <b style="color:#9333ea">${topicRespOk.toLocaleString()}</b> · ไม่สำเร็จ <b style="color:#e11d48">${topicRespFail.toLocaleString()}</b> · <span style="color:#e11d48;font-weight:700">${topicRespFailPct}%</span>`;
+      if (topicRespSubEl) topicRespSubEl.innerHTML = `สำเร็จ <b style="color:#9333ea">${topicRespOk.toLocaleString()}</b> · ไม่สำเร็จ <b style="color:#e11d48">${topicRespFail.toLocaleString()}</b> · <span style="color:#e11d48;font-weight:700">${topicRespFailPct}%</span>${topicDupCut > 0 ? ` · <span style="color:var(--sub)">ตัดซ้ำ ${topicDupCut}</span>` : ''}`;
 
       // Chart Rendering
       if (charts.sales) charts.sales.destroy();
@@ -3813,23 +3919,31 @@
       const rBranchMap = {};
       // Track unique staff per branch from rating data
       const rBranchStaffMap = {};
-      state.rating.forEach(r => {
+      const rBranchRows = state.rating.filter(r => {
         let tMonth = state.selectedMonth !== 'all' ? parseInt(state.selectedMonth) : null;
         let tYear = state.selectedYear !== 'all' ? parseInt(state.selectedYear) : null;
-        if(tMonth !== null && r.month !== tMonth) return;
-        if(tYear !== null && r.year !== tYear) return;
-        
-        // Ensure ALL charts and summary tables respect the category filter unconditionally (case-insensitive + trim)
-        if(state.selectedCat !== 'all' && (r.category || '').trim().toLowerCase() !== state.selectedCat.trim().toLowerCase()) return;
-
+        if (saDateStart && saDateEnd && r.date) {
+          if (r.date < saDateStart || r.date > saDateEnd) return false;
+        } else {
+          if(tMonth !== null && r.month !== tMonth) return false;
+          if(tYear !== null && r.year !== tYear) return false;
+        }
+        if(state.selectedCat !== 'all' && (r.category || '').trim().toLowerCase() !== state.selectedCat.trim().toLowerCase()) return false;
+        return true;
+      });
+      const rBranchTopicCutSet = getTopicDupCutSet(rBranchRows);
+      rBranchRows.forEach(r => {
         let br = r.branch || 'ไม่ระบุสาขา';
         if(!rBranchMap[br]) rBranchMap[br] = { demos: 0, rSum: 0, rCount: 0, discOk: 0, discFail: 0, topicOk: 0, topicFail: 0 };
         rBranchMap[br].demos += 1;
         if(r.rating > 0) { rBranchMap[br].rSum += r.rating; rBranchMap[br].rCount++; }
         let _fb = String(r.feedback1 || '').trim();
         if(_fb && _fb !== '-' && _fb !== 'N/A') rBranchMap[br].discOk++; else rBranchMap[br].discFail++;
-        let _fb2 = String(r.feedback2 || '').trim();
-        if(_fb2 && _fb2 !== '-' && _fb2 !== 'N/A') rBranchMap[br].topicOk++; else rBranchMap[br].topicFail++;
+        if(isTopicSuccessRow(r)) {
+          if (!rBranchTopicCutSet.has(r)) rBranchMap[br].topicOk++;
+        } else {
+          rBranchMap[br].topicFail++;
+        }
         // Track unique staff
         if(!rBranchStaffMap[br]) rBranchStaffMap[br] = new Set();
         let sKey = (r.staffId && r.staffId !== '-') ? r.staffId : r.staffName;
@@ -4075,7 +4189,12 @@
 
       // Render Rating Demo staff summary
       if(state.rating && state.rating.length > 0) {
-        populateRDStaffData(curRating, curSales);
+        const periodRating = state.rating.filter(x => {
+          if (saDateStart && saDateEnd && x.date) return x.date >= saDateStart && x.date <= saDateEnd;
+          return (tYear === null || x.year === tYear) && (tMonth === null || x.month === tMonth);
+        });
+        const rdTargetDays = calcRatingTargetDays(periodRating.length > 0 ? periodRating : curRating);
+        populateRDStaffData(curRating, curSales, rdTargetDays);
       }
     }
 
@@ -5933,13 +6052,49 @@ CRITICAL: All textual values and descriptions inside the JSON MUST BE IN THAI LA
 
     // ===== สรุปข้อมูลรายพนักงาน - หน้า Rating Demo =====
     let _rdStaffData = [];
+    let _rdTargetDays = 0;
+    function getAchieveBadgeStyle(achieved, target) {
+      if (!target || target <= 0) {
+        return { pct: 0, text: '-', badgeStyle: 'background:#f1f5f9;color:#64748b;', cellBg: '', subColor: '#64748b', tier: 'none' };
+      }
+      const pct = (achieved / target) * 100;
+      if (achieved >= target) {
+        return {
+          pct,
+          text: `${achieved.toLocaleString()}/${target.toLocaleString()}`,
+          badgeStyle: 'background:#dcfce7;color:#15803d;border:1px solid #86efac;',
+          cellBg: '#f0fdf4',
+          subColor: '#15803d',
+          tier: 'green'
+        };
+      }
+      if (pct >= 80) {
+        return {
+          pct,
+          text: `${achieved.toLocaleString()}/${target.toLocaleString()}`,
+          badgeStyle: 'background:#fef9c3;color:#a16207;border:1px solid #fde047;',
+          cellBg: '#fefce8',
+          subColor: '#a16207',
+          tier: 'yellow'
+        };
+      }
+      return {
+        pct,
+        text: `${achieved.toLocaleString()}/${target.toLocaleString()}`,
+        badgeStyle: 'background:#fee2e2;color:#dc2626;border:1px solid #fca5a5;',
+        cellBg: '#fff5f5',
+        subColor: '#dc2626',
+        tier: 'red'
+      };
+    }
+
     function renderRDStaffTable() {
       const theadEl = document.getElementById('rd-staff-thead');
       const tbodyEl = document.getElementById('rd-staff-tbody');
       const hlEl = document.getElementById('rd-staff-highlight');
       if(!theadEl || !tbodyEl || !hlEl) return;
       if(!_rdStaffData || _rdStaffData.length === 0) {
-        theadEl.innerHTML = ''; tbodyEl.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--sub);padding:16px;">ไม่มีข้อมูล</td></tr>'; hlEl.innerHTML = ''; return;
+        theadEl.innerHTML = ''; tbodyEl.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--sub);padding:16px;">ไม่มีข้อมูล</td></tr>'; hlEl.innerHTML = ''; return;
       }
       const sortSel = document.getElementById('rd-staff-sort-sel');
       const sortBy = sortSel ? sortSel.value : 'demos_desc';
@@ -5951,11 +6106,23 @@ CRITICAL: All textual values and descriptions inside the JSON MUST BE IN THAI LA
       else if(sortBy==='units_asc') arr.sort((a,b)=>a.units-b.units);
       else if(sortBy==='topicResp_desc') arr.sort((a,b)=>b.topicOk-a.topicOk);
       else if(sortBy==='topicResp_asc') arr.sort((a,b)=>a.topicOk-b.topicOk);
+      else if(sortBy==='achieve_desc') arr.sort((a,b)=>(b.topicOk-a.topicOk)||(b.demos-a.demos));
+      else if(sortBy==='achieve_asc') arr.sort((a,b)=>(a.topicOk-b.topicOk)||(a.demos-b.demos));
       else if(sortBy==='topicFail_desc') arr.sort((a,b)=>{let pa=a.demos>0?(a.topicFail/a.demos):0,pb=b.demos>0?(b.topicFail/b.demos):0;return pb-pa;});
       else if(sortBy==='topicFail_asc') arr.sort((a,b)=>{let pa=a.demos>0?(a.topicFail/a.demos):0,pb=b.demos>0?(b.topicFail/b.demos):0;return pa-pb;});
       else if(sortBy==='rating_desc') arr.sort((a,b)=>(b.rCount>0?b.rSum/b.rCount:0)-(a.rCount>0?a.rSum/a.rCount:0));
       else if(sortBy==='rating_asc') arr.sort((a,b)=>(a.rCount>0?a.rSum/a.rCount:Infinity)-(b.rCount>0?b.rSum/b.rCount:Infinity));
       else arr.sort((a,b)=>a.name.localeCompare(b.name,'th'));
+
+      const rdTarget = _rdTargetDays * 2;
+      let greenCnt = 0, yellowCnt = 0, redCnt = 0, totalDupCut = 0;
+      arr.forEach(s => {
+        totalDupCut += (s.topicDupCut || 0);
+        const info = getAchieveBadgeStyle(s.topicOk || 0, rdTarget);
+        if (info.tier === 'green') greenCnt++;
+        else if (info.tier === 'yellow') yellowCnt++;
+        else if (info.tier === 'red') redCnt++;
+      });
 
       // Highlight cards
       let byDemos = [...arr].sort((a,b)=>b.demos-a.demos);
@@ -5973,6 +6140,16 @@ CRITICAL: All textual values and descriptions inside the JSON MUST BE IN THAI LA
         <div style="font-size:14px;font-weight:700;color:var(--text);">${botDemo.name}</div>
         <div style="font-size:11px;color:var(--sub);">${botDemo.demos} ครั้ง · ${botDemo.units} unit</div></div>
       </div>`;
+      if(rdTarget > 0) hlHtml += `<div class="demo-highlight-card" style="border-left:4px solid var(--accent);flex:1;min-width:240px;">
+        <div style="font-size:24px;line-height:1;">🎯</div>
+        <div><div style="font-size:10px;font-weight:700;color:var(--accent);letter-spacing:.5px;margin-bottom:2px;">เป้าหมาย ACHIEVE (วันที่สูงสุด ${_rdTargetDays} × 2 = ${rdTarget})</div>
+        <div style="font-size:12px;font-weight:700;color:var(--text);display:flex;gap:8px;flex-wrap:wrap;">
+          <span style="color:#15803d;">🟢 ตามเป้า ${greenCnt}</span>
+          <span style="color:#a16207;">🟡 ≥80% ${yellowCnt}</span>
+          <span style="color:#dc2626;">🔴 &lt;80% ${redCnt}</span>
+        </div>
+        <div style="font-size:10px;color:var(--sub);margin-top:2px;">เป้าวันละ 2 · ตัดซ้ำ &lt;30 นาทีในวัน: ${totalDupCut.toLocaleString()} ครั้ง</div></div>
+      </div>`;
       hlEl.innerHTML = hlHtml;
 
       // Overall average for red text comparison
@@ -5980,7 +6157,7 @@ CRITICAL: All textual values and descriptions inside the JSON MUST BE IN THAI LA
       const totalStaff = arr.length;
       const overallDemoPerStaff = totalStaff > 0 ? (totalDemos / totalStaff) : 0;
 
-      theadEl.innerHTML = `<th style="width:36px;text-align:center;font-size:10px;">#</th><th style="text-align:left;">พนักงาน</th><th class="r">Sale Unit</th><th class="r">Att%Unit</th><th class="r" style="background:#fffbeb;">Demo</th><th class="r" style="background:#fdf4ff;">สำเร็จ</th><th class="r" style="background:#fff1f4;">ไม่สำเร็จ</th><th class="r" style="background:#fef3c7;">ความพึงพอใจ</th><th class="r">สาขา</th>`;
+      theadEl.innerHTML = `<th style="width:36px;text-align:center;font-size:10px;">#</th><th style="text-align:left;">พนักงาน</th><th class="r">Sale Unit</th><th class="r">Att%Unit</th><th class="r" style="background:#fffbeb;">Demo</th><th class="r" style="background:#fdf4ff;">สำเร็จ</th><th class="r" style="background:#fff1f4;">ไม่สำเร็จ</th><th class="r" style="background:#f0fdf4;" title="Achieve เทียบเป้าหมาย (วันที่สูงสุด × 2)">Achieve</th><th class="r" style="background:#fef3c7;">ความพึงพอใจ</th><th class="r">สาขา</th>`;
       let tbody = '';
       arr.forEach((s,i) => {
         let rankEmoji = i===0?'🥇':i===1?'🥈':i===2?'🥉':(i+1);
@@ -5990,14 +6167,22 @@ CRITICAL: All textual values and descriptions inside the JSON MUST BE IN THAI LA
         let topicFailPct = s.demos>0?((s.topicFail/s.demos)*100).toFixed(1):'0.0';
         // Red text if this staff's demo count is below average
         let demoStyle = s.demos < overallDemoPerStaff ? 'font-weight:700;color:#e11d48;' : 'font-weight:700;color:var(--accent);';
+        let dupNote = (s.topicDupCut && s.topicDupCut > 0)
+          ? `<div style="font-size:9px;color:var(--rose);font-weight:600;" title="ตัดรายการซ้ำในวันเดียวกันห่างไม่ถึง 30 นาที">ตัดซ้ำ -${s.topicDupCut}</div>`
+          : '';
+        let ach = getAchieveBadgeStyle(s.topicOk || 0, rdTarget);
+        let achHtml = rdTarget > 0
+          ? `<span style="display:inline-block;padding:2px 8px;border-radius:12px;font-weight:700;font-size:12px;${ach.badgeStyle}">${ach.text}</span><div style="font-size:10px;font-weight:600;color:${ach.subColor};margin-top:2px;">${ach.pct.toFixed(0)}%</div>`
+          : '-';
         tbody += `<tr>
           <td style="text-align:center;font-weight:700;color:var(--sub);font-size:11px;">${rankEmoji}</td>
           <td style="text-align:left;"><span class="staff-name" style="font-size:12px;">${s.name}</span><span class="staff-id">${s.id!==s.name?s.id:''}</span></td>
           <td class="text-r" style="font-weight:600;color:var(--green);">${s.units.toLocaleString()}</td>
           <td class="text-r" style="color:var(--sub);">${unitDemoPct}%</td>
           <td class="text-r" style="${demoStyle}background:#fffdf7;">${s.demos.toLocaleString()}</td>
-          <td class="text-r" style="color:#9333ea;font-weight:600;background:#fdf4ff;">${(s.topicOk||0).toLocaleString()}</td>
+          <td class="text-r" style="color:#9333ea;font-weight:600;background:#fdf4ff;">${(s.topicOk||0).toLocaleString()}${dupNote}</td>
           <td class="text-r" style="color:#e11d48;font-weight:600;background:#fff5f5;">${topicFailPct}%</td>
+          <td class="text-r" style="background:${ach.cellBg || '#f8fafc'};">${achHtml}</td>
           <td class="text-r" style="font-weight:700;${ratingColor}background:#fefce8;">${avgRating!=='-'?'★'+avgRating:'-'}</td>
           <td class="text-r" style="font-size:11px;color:var(--sub);">${s.branch||'-'}</td>
         </tr>`;
@@ -6026,18 +6211,26 @@ CRITICAL: All textual values and descriptions inside the JSON MUST BE IN THAI LA
     }
 
     // ===== Populate RD Staff Data from Rating + Sales =====
-    function populateRDStaffData(ratingArr, salesArr) {
+    function populateRDStaffData(ratingArr, salesArr, targetDaysOverride) {
       const rMap = {};
+      const topicCutSet = getTopicDupCutSet(ratingArr);
+      _rdTargetDays = (typeof targetDaysOverride === 'number' && targetDaysOverride > 0)
+        ? targetDaysOverride
+        : calcRatingTargetDays(ratingArr);
       ratingArr.forEach(r => {
         let key = (r.staffId && r.staffId!=='-') ? r.staffId : r.staffName;
         if(!key || key==='ไม่ระบุ') return;
-        if(!rMap[key]) rMap[key] = {name:r.staffName,id:r.staffId,branch:r.branch,demos:0,rSum:0,rCount:0,discOk:0,discFail:0,topicOk:0,topicFail:0,units:0};
+        if(!rMap[key]) rMap[key] = {name:r.staffName,id:r.staffId,branch:r.branch,demos:0,rSum:0,rCount:0,discOk:0,discFail:0,topicOk:0,topicFail:0,topicDupCut:0,units:0};
         rMap[key].demos++;
         if(r.rating>0){rMap[key].rSum+=r.rating;rMap[key].rCount++;}
         let _fb = String(r.feedback1 || '').trim();
         if(_fb && _fb !== '-' && _fb !== 'N/A') rMap[key].discOk++; else rMap[key].discFail++;
-        let _fb2 = String(r.feedback2 || '').trim();
-        if(_fb2 && _fb2 !== '-' && _fb2 !== 'N/A') rMap[key].topicOk++; else rMap[key].topicFail++;
+        if(isTopicSuccessRow(r)) {
+          if (topicCutSet.has(r)) rMap[key].topicDupCut++;
+          else rMap[key].topicOk++;
+        } else {
+          rMap[key].topicFail++;
+        }
       });
       // Cross-reference units from sales
       if(salesArr) {
