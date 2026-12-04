@@ -1283,6 +1283,8 @@
     </div>
     <!-- Action buttons visible on upload page -->
     <div id="upload-actions" style="display:none; margin-top:16px; text-align:center; display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+      <button class="btn-reset" id="btn-back-dashboard" style="display:none; border-color:var(--green); color:var(--green); font-size:13px; padding:8px 16px;"
+        onclick="backToDashboard()">📊 กลับไปดูข้อมูลล่าสุด</button>
       <button class="btn-reset" id="btn-admin-upload" style="display:none; border-color:var(--purple); color:var(--purple); font-size:13px; padding:8px 16px;"
         onclick="openAdmin()">👥 จัดการ User</button>
       <button class="btn-reset" id="btn-chgpass-upload" style="display:none; border-color:var(--accent); color:var(--accent); font-size:13px; padding:8px 16px;"
@@ -1306,12 +1308,13 @@
         <div class="meta-chip">📊 ยอดขาย <span id="meta-sales-date">-</span></div>
         <div class="meta-chip">⭐ Rating Demo <span id="meta-rating-date">-</span></div>
         <div class="meta-chip">👥 พนักงาน <span id="meta-staff-count">-</span></div>
+        <div class="meta-chip" id="cloud-sync-chip" title="สถานะการเก็บข้อมูลบน Cloud">☁️ <span id="meta-cloud-status">-</span></div>
         <button class="btn-reset" id="btn-admin" style="display:none; border-color:var(--purple); color:var(--purple);"
           onclick="openAdmin()">จัดการ User</button>
         <button class="btn-reset" id="btn-chgpass"
           style="display:none; border-color:var(--accent); color:var(--accent);"
           onclick="openChangePass()">เปลี่ยนรหัสผ่าน</button>
-        <button class="btn-reset" onclick="location.reload()">อัปโหลดใหม่</button>
+        <button class="btn-reset" onclick="openReuploadView()">อัปโหลดใหม่</button>
         <button class="btn-reset" onclick="handleLogout()"
           style="border-color:var(--rose); color:var(--rose);">ออกจากระบบ</button>
       </div>
@@ -2291,6 +2294,373 @@
       await CLOUD_SYNC.syncAll();
     })();
 
+    // ======= DASHBOARD DATA PERSISTENCE (IndexedDB + GitHub Cloud Sync) =======
+    function uint8ToBase64(bytes) {
+      let binary = '';
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+      }
+      return btoa(binary);
+    }
+
+    async function gzipString(str) {
+      const bytes = new TextEncoder().encode(str);
+      if (typeof CompressionStream === 'undefined') {
+        return { bytes, compressed: false };
+      }
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      writer.write(bytes);
+      writer.close();
+      const ab = await new Response(cs.readable).arrayBuffer();
+      return { bytes: new Uint8Array(ab), compressed: true };
+    }
+
+    async function decodePayloadBuffer(arrayBuffer) {
+      const u8 = new Uint8Array(arrayBuffer);
+      const isGzip = u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b;
+      if (isGzip) {
+        if (typeof DecompressionStream === 'undefined') {
+          throw new Error('Browser does not support DecompressionStream');
+        }
+        const ds = new DecompressionStream('gzip');
+        const writer = ds.writable.getWriter();
+        writer.write(u8);
+        writer.close();
+        const text = await new Response(ds.readable).text();
+        return JSON.parse(text);
+      }
+      const text = new TextDecoder().decode(u8);
+      return JSON.parse(text);
+    }
+
+    const LOCAL_DATA_CACHE = {
+      dbName: 's7_dashboard_db',
+      storeName: 'cache',
+      key: 'latest_payload',
+      _open() {
+        return new Promise((resolve, reject) => {
+          if (typeof indexedDB === 'undefined') return reject(new Error('IndexedDB unavailable'));
+          const req = indexedDB.open(this.dbName, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(this.storeName)) db.createObjectStore(this.storeName);
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      },
+      async get() {
+        try {
+          const db = await this._open();
+          return await new Promise((resolve) => {
+            const tx = db.transaction(this.storeName, 'readonly');
+            const req = tx.objectStore(this.storeName).get(this.key);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          });
+        } catch (e) {
+          return null;
+        }
+      },
+      async set(record) {
+        try {
+          const db = await this._open();
+          return await new Promise((resolve) => {
+            const tx = db.transaction(this.storeName, 'readwrite');
+            tx.objectStore(this.storeName).put(record, this.key);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          });
+        } catch (e) {
+          return false;
+        }
+      }
+    };
+
+    const CLOUD_DATA_SYNC = {
+      metaPath: 'data/dashboard-meta.json',
+      dataPath: 'data/dashboard-data.json.gz',
+      async _fetchWithOptionalAuth(url, headers) {
+        const authHeaders = Object.assign({}, headers, { 'Authorization': `token ${CLOUD_SYNC.token}` });
+        let res = await fetch(url, { headers: authHeaders, cache: 'no-store' });
+        if (res.status === 401 || res.status === 403) {
+          res = await fetch(url, { headers, cache: 'no-store' });
+        }
+        return res;
+      },
+      async fetchMeta() {
+        try {
+          const url = `https://api.github.com/repos/${CLOUD_SYNC.owner}/${CLOUD_SYNC.repo}/contents/${this.metaPath}`;
+          const res = await this._fetchWithOptionalAuth(url, { 'Accept': 'application/vnd.github.v3+json' });
+          if (!res.ok) return null;
+          const data = await res.json();
+          const meta = JSON.parse(decodeURIComponent(escape(atob(data.content.replace(/\s/g, '')))));
+          meta._metaSha = data.sha;
+          return meta;
+        } catch (e) {
+          console.warn('☁️ Cloud Data Meta fetch error:', e);
+          return null;
+        }
+      },
+      async fetchData(meta) {
+        try {
+          const targetPath = (meta && meta.dataPath) ? meta.dataPath : this.dataPath;
+          const url = `https://api.github.com/repos/${CLOUD_SYNC.owner}/${CLOUD_SYNC.repo}/contents/${targetPath}`;
+          const res = await this._fetchWithOptionalAuth(url, { 'Accept': 'application/vnd.github.v3.raw' });
+          if (!res.ok) return null;
+          const ab = await res.arrayBuffer();
+          return await decodePayloadBuffer(ab);
+        } catch (e) {
+          console.warn('☁️ Cloud Data fetch error:', e);
+          return null;
+        }
+      },
+      async _getDataDirShas() {
+        try {
+          const url = `https://api.github.com/repos/${CLOUD_SYNC.owner}/${CLOUD_SYNC.repo}/contents/data`;
+          const res = await fetch(url, {
+            headers: { 'Accept': 'application/vnd.github.v3+json', 'Authorization': `token ${CLOUD_SYNC.token}` },
+            cache: 'no-store'
+          });
+          if (!res.ok) return {};
+          const list = await res.json();
+          const map = {};
+          if (Array.isArray(list)) list.forEach(item => { map[item.path] = item.sha; });
+          return map;
+        } catch (e) {
+          return {};
+        }
+      },
+      async save(payload) {
+        try {
+          const jsonStr = JSON.stringify(payload);
+          const { bytes, compressed } = await gzipString(jsonStr);
+          const b64Data = uint8ToBase64(bytes);
+          const shaMap = await this._getDataDirShas();
+
+          const dataBody = {
+            message: `data: update dashboard dataset (${payload.updatedAt})`,
+            content: b64Data
+          };
+          if (shaMap[this.dataPath]) dataBody.sha = shaMap[this.dataPath];
+
+          const dataRes = await fetch(`https://api.github.com/repos/${CLOUD_SYNC.owner}/${CLOUD_SYNC.repo}/contents/${this.dataPath}`, {
+            method: 'PUT',
+            headers: {
+              'Accept': 'application/vnd.github.v3+json',
+              'Authorization': `token ${CLOUD_SYNC.token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(dataBody)
+          });
+          if (!dataRes.ok) {
+            const errText = await dataRes.text();
+            throw new Error(`HTTP ${dataRes.status}: ${errText}`);
+          }
+          const dataResult = await dataRes.json();
+          const dataSha = dataResult.content ? dataResult.content.sha : null;
+
+          const meta = {
+            version: 2,
+            updatedAt: payload.updatedAt,
+            updatedBy: payload.updatedBy,
+            compressed,
+            dataPath: this.dataPath,
+            dataSha,
+            fileNames: payload.fileNames,
+            salesCount: (payload.sales || []).length,
+            ratingCount: (payload.rating || []).length
+          };
+          const metaStr = JSON.stringify(meta, null, 2);
+          const metaBody = {
+            message: `data: update dashboard meta (${payload.updatedAt})`,
+            content: btoa(unescape(encodeURIComponent(metaStr)))
+          };
+          if (shaMap[this.metaPath]) metaBody.sha = shaMap[this.metaPath];
+
+          const metaRes = await fetch(`https://api.github.com/repos/${CLOUD_SYNC.owner}/${CLOUD_SYNC.repo}/contents/${this.metaPath}`, {
+            method: 'PUT',
+            headers: {
+              'Accept': 'application/vnd.github.v3+json',
+              'Authorization': `token ${CLOUD_SYNC.token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(metaBody)
+          });
+          if (!metaRes.ok) {
+            const errText = await metaRes.text();
+            throw new Error(`Meta HTTP ${metaRes.status}: ${errText}`);
+          }
+          return { ok: true, meta };
+        } catch (e) {
+          console.error('☁️ Cloud Data Save error:', e);
+          return { ok: false, error: e.message || String(e) };
+        }
+      }
+    };
+
+    function formatCloudTime(isoStr) {
+      if (!isoStr) return '-';
+      const d = new Date(isoStr);
+      if (isNaN(d.getTime())) return isoStr;
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mi = String(d.getMinutes()).padStart(2, '0');
+      return `${dd}/${mm} ${hh}:${mi}`;
+    }
+
+    function updateCloudStatusUI(text, color) {
+      const el = document.getElementById('meta-cloud-status');
+      if (el) {
+        el.textContent = text;
+        if (color) el.style.color = color;
+        else el.style.color = '';
+      }
+    }
+
+    function hydrateDashboardPayload(payload) {
+      if (!payload) return false;
+      const sales = Array.isArray(payload.sales) ? payload.sales : [];
+      const rating = Array.isArray(payload.rating) ? payload.rating : [];
+      if (sales.length === 0 && rating.length === 0) return false;
+
+      state.sales = sales;
+      state.rating = rating;
+      state.fileNames = payload.fileNames || { sales: '', rating: '' };
+      state.selectedMonth = 'all';
+      state.selectedYear = 'all';
+      state.selectedBranch = 'all';
+      state.selectedCat = 'all';
+      state.selectedStaff = 'all';
+      state.availableMonths = new Set();
+      state.availableYears = new Set();
+      state.availableBranches = new Set();
+      state.availableCats = new Set();
+      state.availableStaffs = new Map();
+
+      sales.forEach(s => {
+        if (s.year) state.availableYears.add(s.year);
+        if (s.month) state.availableMonths.add(s.month);
+        if (s.branch && s.branch !== 'ไม่ระบุสาขา') state.availableBranches.add(s.branch);
+        if (s.category) state.availableCats.add(s.category);
+        if (s.staffName && s.staffName !== 'ไม่ระบุ') {
+          const sKey = (s.staffId && s.staffId !== '-') ? s.staffId : s.staffName;
+          if (!state.availableStaffs.has(sKey)) state.availableStaffs.set(sKey, s.staffName);
+        }
+      });
+      rating.forEach(r => {
+        if (r.year) state.availableYears.add(r.year);
+        if (r.month) state.availableMonths.add(r.month);
+        if (r.branch && r.branch !== 'ไม่ระบุสาขา') state.availableBranches.add(r.branch);
+        if (r.category) state.availableCats.add(r.category);
+      });
+
+      if (state.availableYears.size > 0) state.selectedYear = Math.max(...Array.from(state.availableYears)).toString();
+      if (state.availableMonths.size > 0) state.selectedMonth = Math.max(...Array.from(state.availableMonths)).toString();
+
+      saDateStart = null; saDateEnd = null;
+      const dsEl = document.getElementById('sa-date-start');
+      const deEl = document.getElementById('sa-date-end');
+      if (dsEl) dsEl.value = '';
+      if (deEl) deEl.value = '';
+
+      populateFilters();
+      const uploadView = document.getElementById('upload-view');
+      const dashView = document.getElementById('dashboard-view');
+      if (uploadView) uploadView.style.display = 'none';
+      if (dashView) dashView.style.display = 'block';
+      const backBtn = document.getElementById('btn-back-dashboard');
+      if (backBtn) backBtn.style.display = 'inline-block';
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+      renderDashboard();
+
+      if (payload.updatedAt) {
+        const who = payload.updatedBy ? ` (${payload.updatedBy})` : '';
+        updateCloudStatusUI(`อัปเดต ${formatCloudTime(payload.updatedAt)}${who}`, 'var(--green)');
+      }
+      return true;
+    }
+
+    let _isRestoringData = false;
+    async function restoreSavedDashboardData() {
+      if (_isRestoringData) return;
+      _isRestoringData = true;
+      const loadingEl = document.getElementById('loading-indicator');
+      const uploadBtn = document.querySelector('.upload-btn');
+      const origLoadingText = loadingEl ? loadingEl.textContent : '';
+      try {
+        const localCached = await LOCAL_DATA_CACHE.get();
+        let shownFromLocal = false;
+        if (localCached && localCached.payload) {
+          shownFromLocal = hydrateDashboardPayload(localCached.payload);
+        }
+        if (!shownFromLocal && loadingEl) {
+          if (uploadBtn) uploadBtn.style.display = 'none';
+          loadingEl.textContent = '☁️ กำลังตรวจสอบข้อมูลล่าสุดจาก Cloud...';
+          loadingEl.style.display = 'block';
+        }
+
+        const meta = await CLOUD_DATA_SYNC.fetchMeta();
+        if (meta && meta.updatedAt) {
+          const sameVersion = localCached && localCached.dataSha && meta.dataSha && localCached.dataSha === meta.dataSha;
+          const sameTime = localCached && localCached.payload && localCached.payload.updatedAt === meta.updatedAt;
+          if (!sameVersion && !sameTime) {
+            if (shownFromLocal) updateCloudStatusUI('กำลังอัปเดตข้อมูลใหม่จาก Cloud...', 'var(--accent)');
+            const cloudPayload = await CLOUD_DATA_SYNC.fetchData(meta);
+            if (cloudPayload) {
+              await LOCAL_DATA_CACHE.set({ dataSha: meta.dataSha || null, payload: cloudPayload });
+              hydrateDashboardPayload(cloudPayload);
+            }
+          } else if (!shownFromLocal && localCached && localCached.payload) {
+            hydrateDashboardPayload(localCached.payload);
+          }
+        }
+      } catch (e) {
+        console.warn('Restore dashboard data error:', e);
+      } finally {
+        _isRestoringData = false;
+        const dashView = document.getElementById('dashboard-view');
+        if (dashView && dashView.style.display !== 'block') {
+          if (uploadBtn) uploadBtn.style.display = 'inline-block';
+          if (loadingEl) {
+            loadingEl.style.display = 'none';
+            loadingEl.textContent = origLoadingText || '⏳ กำลังประมวลผลและจับคู่ข้อมูล...';
+          }
+        }
+      }
+    }
+
+    window.openReuploadView = function () {
+      const dashView = document.getElementById('dashboard-view');
+      const uploadView = document.getElementById('upload-view');
+      const loadingEl = document.getElementById('loading-indicator');
+      const uploadBtn = document.querySelector('.upload-btn');
+      const backBtn = document.getElementById('btn-back-dashboard');
+      const fi = document.getElementById('fileInput');
+      if (fi) fi.value = '';
+      if (uploadBtn) uploadBtn.style.display = 'inline-block';
+      if (loadingEl) {
+        loadingEl.textContent = '⏳ กำลังประมวลผลและจับคู่ข้อมูล...';
+        loadingEl.style.display = 'none';
+      }
+      if (backBtn) {
+        backBtn.style.display = (state.sales.length > 0 || state.rating.length > 0) ? 'inline-block' : 'none';
+      }
+      if (dashView) dashView.style.display = 'none';
+      if (uploadView) uploadView.style.display = 'flex';
+    };
+
+    window.backToDashboard = function () {
+      if (state.sales.length === 0 && state.rating.length === 0) return;
+      const dashView = document.getElementById('dashboard-view');
+      const uploadView = document.getElementById('upload-view');
+      if (uploadView) uploadView.style.display = 'none';
+      if (dashView) dashView.style.display = 'block';
+    };
+
     function checkLogin() {
       if (sessionStorage.getItem('s7_logged_in') !== 'true') {
         document.getElementById('upload-view').style.display = 'none';
@@ -2309,6 +2679,7 @@
         }
         if (document.getElementById('btn-chgpass')) document.getElementById('btn-chgpass').style.display = 'inline-block';
         if (document.getElementById('btn-chgpass-upload')) document.getElementById('btn-chgpass-upload').style.display = 'inline-block';
+        restoreSavedDashboardData();
       }
     }
 
@@ -2456,6 +2827,7 @@
         if (btnCp) btnCp.style.display = 'inline-block';
         const btnCp2 = document.getElementById('btn-chgpass-upload');
         if (btnCp2) btnCp2.style.display = 'inline-block';
+        restoreSavedDashboardData();
       } else {
         const errorEl = document.getElementById('login-error');
         if (errorEl) errorEl.style.display = 'block';
@@ -2554,9 +2926,43 @@
 
     async function handleFiles(files) {
       if (files.length === 0) return;
-      document.querySelector('.upload-btn').style.display = 'none';
-      document.getElementById('loading-indicator').style.display = 'block';
+      const uploadBtn = document.querySelector('.upload-btn');
+      const loadingEl = document.getElementById('loading-indicator');
+      if (uploadBtn) uploadBtn.style.display = 'none';
+      if (loadingEl) {
+        loadingEl.textContent = '⏳ กำลังประมวลผลและจับคู่ข้อมูล...';
+        loadingEl.style.display = 'block';
+      }
+
+      // Reset current dataset so each new upload cleanly replaces previous data
+      state.sales = [];
+      state.rating = [];
+      state.fileNames = { sales: '', rating: '' };
+      state.selectedMonth = 'all';
+      state.selectedYear = 'all';
+      state.selectedBranch = 'all';
+      state.selectedCat = 'all';
+      state.selectedStaff = 'all';
+      state.availableMonths = new Set();
+      state.availableYears = new Set();
+      state.availableBranches = new Set();
+      state.availableCats = new Set();
+      state.availableStaffs = new Map();
+      saDateStart = null;
+      saDateEnd = null;
+      const dsEl = document.getElementById('sa-date-start');
+      const deEl = document.getElementById('sa-date-end');
+      if (dsEl) dsEl.value = '';
+      if (deEl) deEl.value = '';
+
       for (const file of files) { await processFile(file); }
+
+      if (state.sales.length === 0 && state.rating.length === 0) {
+        alert('ไม่พบข้อมูลยอดขายหรือ Rating ในไฟล์ที่อัปโหลด');
+        if (uploadBtn) uploadBtn.style.display = 'inline-block';
+        if (loadingEl) loadingEl.style.display = 'none';
+        return;
+      }
 
       // Set default selection to latest year and month
       if (state.availableYears.size > 0) state.selectedYear = Math.max(...Array.from(state.availableYears)).toString();
@@ -2565,8 +2971,29 @@
       populateFilters();
       document.getElementById('upload-view').style.display = 'none';
       document.getElementById('dashboard-view').style.display = 'block';
+      const backBtn = document.getElementById('btn-back-dashboard');
+      if (backBtn) backBtn.style.display = 'inline-block';
       if (typeof lucide !== 'undefined') lucide.createIcons();
       renderDashboard();
+
+      // Persist uploaded dataset locally (IndexedDB) + Cloud (GitHub) until next upload
+      const payload = {
+        version: 2,
+        updatedAt: new Date().toISOString(),
+        updatedBy: sessionStorage.getItem('s7_logged_user') || 'unknown',
+        fileNames: state.fileNames,
+        sales: state.sales,
+        rating: state.rating
+      };
+      updateCloudStatusUI('กำลังบันทึกขึ้น Cloud...', 'var(--accent)');
+      await LOCAL_DATA_CACHE.set({ dataSha: null, payload });
+      const res = await CLOUD_DATA_SYNC.save(payload);
+      if (res.ok && res.meta) {
+        await LOCAL_DATA_CACHE.set({ dataSha: res.meta.dataSha, payload });
+        updateCloudStatusUI(`อัปเดต ${formatCloudTime(payload.updatedAt)} (${payload.updatedBy})`, 'var(--green)');
+      } else {
+        updateCloudStatusUI('บันทึกเฉพาะเครื่องนี้ (Cloud ไม่สำเร็จ)', 'var(--amber)');
+      }
     }
 
     function processFile(file) {
