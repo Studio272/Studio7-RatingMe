@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "updatedAt": "2026-12-04T12:30:43.585Z",
+  "updatedBy": "admin",
+  "compressed": true,
+  "dataPath": "data/dashboard-data.json.gz",
+  "dataSha": "88339f388981840565b4b18c5865b6578db7f7b8",
+  "fileNames": {
+    "sales": "",
+    "rating": "Report_Ratingme_Dashboard_วันที่ 2026_12_01 ถึง 2026_12_04.xlsx"
+  },
+  "salesCount": 0,
+  "ratingCount": 28
+}
