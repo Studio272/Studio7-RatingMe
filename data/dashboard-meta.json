@@ -1,14 +1,14 @@
 {
   "version": 2,
-  "updatedAt": "2026-12-05T08:25:25.608Z",
+  "updatedAt": "2026-12-06T04:33:31.866Z",
   "updatedBy": "admin",
   "compressed": true,
   "dataPath": "data/dashboard-data.json.gz",
-  "dataSha": "e6f92f2fdc288c9659d7c230c04a206a2230745b",
+  "dataSha": "a65e9388767de2bf344d47d6e9a31fa67e1b34ca",
   "fileNames": {
     "sales": "",
-    "rating": "Report_Ratingme_Dashboard_วันที่ 2026_12_01 ถึง 2026_12_05.xlsx"
+    "rating": "Report_Ratingme_Dashboard_วันที่ 2026_12_01 ถึง 2026_12_06.xlsx"
   },
   "salesCount": 0,
-  "ratingCount": 49
+  "ratingCount": 66
 }
